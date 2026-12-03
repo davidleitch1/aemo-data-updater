@@ -31,6 +31,7 @@ import pandas as pd
 from .unified_collector import UnifiedAEMOCollector, classify_duid_fuel
 from ..replica import refresh_replica
 from .. import bid_file_state
+from .. import network_outages
 from ..alerts import build_default_dispatcher
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,11 @@ class DuckDBCollector(UnifiedAEMOCollector):
         )
         self.constraints_db_path = Path(constraints_db_path)
         self._constraints_attempts = {}   # filename -> failed store attempts
+        # PUBLIC_NETWORK outage files are applied in the constraints step (network_outages.py),
+        # so the collector is the only regular writer of constraints.duckdb.
+        # 30 s like the other nemweb listings, so a hung request cannot stall a cycle for long
+        self._network_get = lambda url: network_outages.http_get(url, timeout=30)
+        self._network_empty_name = None   # newest file had no rows; do not re-download it
         logger.info(f"Constraints DuckDB database: {self.constraints_db_path}")
 
         # Verify tables exist (temporary connection)
@@ -670,7 +676,8 @@ class DuckDBCollector(UnifiedAEMOCollector):
         url = self.current_urls['prices5']
         files = self.get_latest_files(url, 'PUBLIC_DISPATCHIS_')
         batch = self._select_new_files('constraints5', files)
-        if not batch:
+        outages = self._pending_network_outages()   # network fetch, before taking the lock
+        if not batch and outages is None:
             return False
 
         seen = self.last_files['constraints5']
@@ -689,11 +696,17 @@ class DuckDBCollector(UnifiedAEMOCollector):
             logger.error(f"constraints: cannot open {self.constraints_db_path}: {e}")
             for filename in batch:
                 retry_later(filename)
-            return False
+            return False   # outages: state not updated, so the next cycle retries
 
         stored = 0
+        applied = None
         try:
             cstore.ensure_tables(conn)
+            if outages is not None:
+                try:
+                    applied = cstore.upsert_outages(conn, outages.detail, outages.sets)
+                except Exception as e:
+                    logger.error(f"network outages: failed to store {outages.name}: {e}")
             for filename in batch:
                 try:
                     content = self._fetch_csv_bytes(url, filename)
@@ -714,8 +727,33 @@ class DuckDBCollector(UnifiedAEMOCollector):
 
         if stored:
             logger.info(f"DuckDB: stored constraints for {stored} DispatchIS files")
+        if applied is not None:
+            network_outages.mark_applied(self._network_state_path(), outages.name)
+            logger.info(f"network outages: {outages.name}: " + "; ".join(
+                f"{t} new {n}, already present {q}" for t, (n, q) in applied.items()))
+        if stored or applied is not None:
             self._copy_constraints_to_readonly()
-        return stored > 0
+        return stored > 0 or applied is not None
+
+    def _network_state_path(self) -> Path:
+        return self.constraints_db_path.parent / network_outages.STATE_NAME
+
+    def _pending_network_outages(self):
+        """The newest PUBLIC_NETWORK file's rows if not yet applied, else None. A network error
+        or an empty file is logged and skipped; the next cycle tries again (an empty file is
+        not re-downloaded until a newer one is listed)."""
+        try:
+            p = network_outages.fetch_pending(self._network_state_path(), get=self._network_get,
+                                              skip=self._network_empty_name)
+        except Exception as e:
+            logger.warning(f"network outages: cannot fetch: {e}")
+            return None
+        if p is not None and not p.detail and not p.sets:
+            logger.warning(f"network outages: {p.name} has no OUTAGEDETAIL or "
+                           f"OUTAGECONSTRAINTSET rows; skipped")
+            self._network_empty_name = p.name
+            return None
+        return p
 
     def _copy_constraints_to_readonly(self):
         """Atomically refresh constraints_readonly.duckdb for readers."""
