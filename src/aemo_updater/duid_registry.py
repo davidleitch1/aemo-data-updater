@@ -29,6 +29,8 @@ PUMP_LOAD_FUEL = None
 SKIP_PREFIXES = ('RT_', 'DG_')
 PLACEHOLDER_PREFIX = '[auto-classified'
 MAPPING_COLS = ['region', 'site name', 'owner', 'duid', 'capacity_mw', 'storage_mwh', 'fuel']
+# AEMO registered values kept beside the measured capacity_mw / storage_mwh of batteries
+REGISTERED_COLS = ['capacity_mw_registered', 'storage_mwh_registered']
 
 CAP_BAND_LOW = 0.8
 CAP_BAND_HIGH = 1.2
@@ -338,10 +340,22 @@ def _new_row(duid, r, today):
     storage = _ref_storage(r) if battery else 0.0
     name = _s(r['r_station']) or f'{PLACEHOLDER_PREFIX} {today.isoformat()}]'
     owner = clean_owner(r['r_participant'])
-    return {'region': _region_of(r), 'site name': name, 'owner': owner, 'duid': duid,
-            'capacity_mw': _clean(cap), 'storage_mwh': _clean(0.0 if storage != storage and not battery
-                                                              else storage),
-            'fuel': fuel}
+    row = {'region': _region_of(r), 'site name': name, 'owner': owner, 'duid': duid,
+           'capacity_mw': _clean(cap), 'storage_mwh': _clean(0.0 if storage != storage and not battery
+                                                             else storage),
+           'fuel': fuel}
+    # written only when the table has the registered columns (see apply_plan)
+    row['capacity_mw_registered'] = row['capacity_mw'] if battery else None
+    row['storage_mwh_registered'] = row['storage_mwh'] if battery else None
+    return row
+
+
+def _get(row, key):
+    """row[key], or None when the row has no such column."""
+    try:
+        return row[key] if key in row.index else None
+    except AttributeError:
+        return row.get(key)
 
 
 def _conflicts_for(duid, row, r):
@@ -355,6 +369,8 @@ def _conflicts_for(duid, row, r):
                         detail='MMS REGIONID' if not _blank(r['m_region']) else 'registration Region'))
     # capacity
     cap = row['capacity_mw']
+    if fuel == 'Battery Storage' and _pos(_get(row, 'capacity_mw_registered')) == _pos(_get(row, 'capacity_mw_registered')):
+        cap = _get(row, 'capacity_mw_registered')     # measured capacity_mw is not AEMO's figure
     if not load and _pos(cap) == _pos(cap):
         vals = [v for v in (r['r_regcap'], r['r_maxcap']) if _pos(v) == _pos(v)]
         src = 'registration'
@@ -368,11 +384,14 @@ def _conflicts_for(duid, row, r):
                                 source=' / '.join(f'{float(v):g}' for v in vals),
                                 detail=f'{src} Reg/Max Cap; allowed {lo:g} to {hi:g} MW'))
     # storage
-    if fuel == 'Battery Storage' and _pos(row['storage_mwh']) == _pos(row['storage_mwh']):
+    sto = row['storage_mwh']
+    if fuel == 'Battery Storage' and _pos(_get(row, 'storage_mwh_registered')) == _pos(_get(row, 'storage_mwh_registered')):
+        sto = _get(row, 'storage_mwh_registered')
+    if fuel == 'Battery Storage' and _pos(sto) == _pos(sto):
         ref = _ref_storage(r)
-        if ref == ref and abs(float(row['storage_mwh']) - ref) / ref > STORAGE_TOL:
-            out.append(dict(duid=duid, kind='storage', mapping=float(row['storage_mwh']), source=ref,
-                            detail=f'differs by {abs(float(row["storage_mwh"]) - ref) / ref:.0%}'))
+        if ref == ref and abs(float(sto) - ref) / ref > STORAGE_TOL:
+            out.append(dict(duid=duid, kind='storage', mapping=float(sto), source=ref,
+                            detail=f'differs by {abs(float(sto) - ref) / ref:.0%}'))
     # fuel (NULL fuel on an MMS LOAD row is intentional)
     if fuel is not None and r['in_reg'] and fuel_contradicts(fuel, r['r_fuel'], r['r_fueld']):
         out.append(dict(duid=duid, kind='fuel', mapping=fuel,
@@ -387,6 +406,7 @@ def build_plan(mapping: pd.DataFrame, ref: pd.DataFrame, active, today: dt.date 
     active = {d for d in active if not is_skipped(d)}
     mapping = mapping.drop_duplicates('duid')
     mapped = set(mapping['duid'])
+    has_reg = all(c in mapping.columns for c in REGISTERED_COLS)
 
     # INSERT
     for duid in sorted(active - mapped):
@@ -402,6 +422,9 @@ def build_plan(mapping: pd.DataFrame, ref: pd.DataFrame, active, today: dt.date 
         plan.inserts.append(row)
         for col in MAPPING_COLS:
             if col != 'duid':
+                plan.edits.append(dict(duid=duid, action='insert', field=col, old=None, new=row[col]))
+        if has_reg and row['fuel'] == 'Battery Storage':
+            for col in REGISTERED_COLS:
                 plan.edits.append(dict(duid=duid, action='insert', field=col, old=None, new=row[col]))
 
     # FILL and conflicts
@@ -427,6 +450,12 @@ def build_plan(mapping: pd.DataFrame, ref: pd.DataFrame, active, today: dt.date 
             sto = _ref_storage(r)
             if sto == sto:
                 fill['storage_mwh'] = sto
+        if has_reg and fuel == 'Battery Storage':
+            for col, ref_val in (('capacity_mw_registered', _ref_capacity(r, True)),
+                                 ('storage_mwh_registered', _ref_storage(r))):
+                cur = _get(row, col)
+                if (pd.isna(cur) or float(cur) == 0) and ref_val == ref_val:
+                    fill[col] = ref_val
         if _s(row['site name']).startswith(PLACEHOLDER_PREFIX) or str(row['site name']).startswith(PLACEHOLDER_PREFIX):
             station = _s(r['r_station'])
             if station:
@@ -467,10 +496,14 @@ def apply_plan(con, plan: Plan) -> None:
             sets = ', '.join(f'"{c}" = ?' for c in cols)
             con.execute(f'UPDATE duid_mapping SET {sets} WHERE duid = ?',
                         [_clean(fill[c]) for c in cols] + [duid])
+        have = {r[0] for r in con.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'duid_mapping'"
+        ).fetchall()}
+        cols = MAPPING_COLS + (REGISTERED_COLS if all(c in have for c in REGISTERED_COLS) else [])
         for row in plan.inserts:
-            con.execute('INSERT INTO duid_mapping (region, "site name", owner, duid, capacity_mw, '
-                        'storage_mwh, fuel) VALUES (?,?,?,?,?,?,?)',
-                        [_clean(row[c]) for c in MAPPING_COLS])
+            names = ', '.join(f'"{c}"' for c in cols)
+            con.execute(f'INSERT INTO duid_mapping ({names}) VALUES ({", ".join("?" * len(cols))})',
+                        [_clean(row.get(c)) for c in cols])
         con.execute('COMMIT')
     except Exception:
         con.execute('ROLLBACK')
