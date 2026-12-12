@@ -136,13 +136,14 @@ def test_es_lo_floored_at_zero_and_initial_fallback():
 
 
 def _monthly_frame(months, operating_days, es_range, opf='2025-01-01', reg_mw=100.0, reg_mwh=200.0,
-                   mw_offer=None, eta=None):
+                   mw_offer=None, eta=None, max_run=None):
     n = len(months)
     return pd.DataFrame({
         'duid': 'U1', 'month': pd.to_datetime(months), 'data_days': 30,
         'operating_days': operating_days, 'es_hi': es_range, 'es_lo': 0.0, 'es_range': es_range,
         'mw_offer': mw_offer if mw_offer is not None else [90.0] * n,
         'eta_dis': eta if eta is not None else [1.0] * n,
+        'max_run_mwh': max_run if max_run is not None else [0.0] * n,
         'reg_mw': reg_mw, 'reg_mwh': reg_mwh,
         'operating_from': pd.Timestamp(opf) if opf else pd.NaT})
 
@@ -172,16 +173,60 @@ def test_low_use_before_any_operating_is_null():
     assert out['usable_mwh'].iloc[1] == 120
 
 
-def test_clamp_above_registered_with_flag():
+def test_no_mwh_clamp_above_registered_flag_only():
     f = _monthly_frame(['2025-01-01', '2025-02-01'], [20, 20], [260.0, 230.0], reg_mwh=200.0,
                        mw_offer=[500.0, 90.0])
     out = bc.classify_and_roll(f)
-    assert out['usable_mwh'].tolist() == [200.0, 200.0]    # 260 > 230 clamps; Feb max(260,230) clamps
+    assert out['usable_mwh'].tolist() == [260.0, 260.0]    # measured value kept
     assert 'es_above_registered' in out['flags'].iloc[0]
-    assert out['usable_mw'].iloc[0] == pytest.approx(105.0)   # 1.05 x 100
+    assert out['usable_mw'].iloc[0] == pytest.approx(105.0)   # MW clamp (1.05 x reg) is unchanged
     cur = bc.current_values(out, reg_df(U1=(100, 200))).iloc[0]
     assert 'es_above_registered' in cur['flags']
-    assert cur['usable_mwh'] == 200.0
+    assert cur['usable_mwh'] == 260.0
+
+
+def test_run_is_floor_on_usable_mwh_with_flag():
+    f = _monthly_frame(['2025-01-01', '2025-02-01', '2025-03-01'], [20, 20, 20], [100.0, 100.0, 100.0],
+                       max_run=[104.0, 150.0, 10.0])
+    out = bc.classify_and_roll(f).set_index('month')
+    jan, feb, mar = out.iloc[0], out.iloc[1], out.iloc[2]
+    assert jan['usable_mwh'] == 104.0 and 'run_exceeds_es' not in jan['flags']   # 104 <= 1.05 x 100
+    assert feb['usable_mwh'] == 150.0 and 'run_exceeds_es' in feb['flags']
+    assert feb['max_run_roll'] == 150.0 and feb['es_range_roll'] == 100.0
+    assert mar['usable_mwh'] == 150.0 and 'run_exceeds_es' in mar['flags']       # rolling 3-month max
+    cur = bc.current_values(out.reset_index(), reg_df(U1=(100, 200))).iloc[0]
+    assert cur['usable_mwh'] == 150.0 and 'run_exceeds_es' in cur['flags']
+    assert cur['max_run_roll'] == 150.0 and cur['es_range_roll'] == 100.0
+
+
+def test_run_floor_not_applied_to_non_operating_months():
+    f = _monthly_frame(['2025-01-01', '2025-02-01'], [20, 5], [100.0, 100.0], max_run=[100.0, 400.0])
+    out = bc.classify_and_roll(f)
+    assert out['status'].tolist() == ['operating', 'low_use']
+    assert out['usable_mwh'].tolist() == [100.0, 100.0]
+
+
+def test_monthly_max_run_mwh_from_scada_assigned_to_start_month():
+    reg = reg_df(U1=(50, 100))
+    bu, sc = gen_unit('U1', 40)
+    m = bc.monthly_stats(bu, sc, reg).set_index('month')
+    assert m['max_run_mwh'].iloc[0] == pytest.approx(100.0)     # 24 x 50 MW / 12
+    # a run starting 31 Jan 03:55 trading-day-wise belongs to January even if it ends in February
+    t = pd.date_range('2025-02-01 03:00', periods=48, freq='5min')   # trading day 31 Jan
+    extra = pd.DataFrame({'settlementdate': t, 'duid': 'U1', 'scadavalue': 60.0})
+    sc2 = pd.concat([sc[~sc['settlementdate'].isin(t)], extra], ignore_index=True)
+    m2 = bc.monthly_stats(bu, sc2, reg).set_index('month')
+    assert m2['max_run_mwh'].iloc[0] == pytest.approx(48 * 60 / 12)
+
+
+def test_fallback_uses_larger_run_than_registered():
+    f = _monthly_frame(['2025-01-01'], [20], [100.0], reg_mwh=200.0, eta=[2.0], max_run=[250.0])
+    cur = bc.current_values(bc.classify_and_roll(f), reg_df(U1=(100, 200))).iloc[0]
+    assert cur['status'] == 'registered_fallback' and 'es_unreliable' in cur['flags']
+    assert cur['usable_mwh'] == 250.0
+    f2 = _monthly_frame(['2025-01-01'], [20], [100.0], reg_mwh=200.0, eta=[2.0], max_run=[150.0])
+    cur2 = bc.current_values(bc.classify_and_roll(f2), reg_df(U1=(100, 200))).iloc[0]
+    assert cur2['usable_mwh'] == 200.0
 
 
 def test_seasonal_mw_vbb_like():
@@ -261,7 +306,7 @@ def make_aemo_db(path, with_registered=False):
 
 
 def current_frame(rows):
-    base = dict(eta_dis=1.0, operating_from=pd.Timestamp('2025-01-01'), flags='',
+    base = dict(es_range_roll=100.0, max_run_roll=100.0, eta_dis=1.0, operating_from=pd.Timestamp('2025-01-01'), flags='',
                 basis_month=pd.Timestamp('2025-02-01'), built_at=pd.Timestamp('2025-03-01 02:00'))
     return pd.DataFrame([{**base, **r} for r in rows])[bc.CURRENT_COLS]
 
@@ -279,6 +324,11 @@ def test_write_capacity_tables_replaced(tmp_path):
     types = dict(con.execute('DESCRIBE battery_capacity_monthly').fetchall() and
                  [(r[0], r[1]) for r in con.execute('DESCRIBE battery_capacity_monthly').fetchall()])
     assert types['month'] == 'DATE'
+    for col in ('max_run_mwh', 'es_range_roll', 'max_run_roll'):
+        assert types[col] == 'DOUBLE'
+    ccols = {r[0] for r in con.execute('DESCRIBE battery_capacity').fetchall()}
+    assert {'es_range_roll', 'max_run_roll'} <= ccols
+    assert con.execute('SELECT max_run_roll FROM battery_capacity').fetchone()[0] == pytest.approx(100.0)
 
 
 def test_update_mapping_adds_registered_once_and_updates_batteries(tmp_path):
@@ -353,42 +403,36 @@ def test_validate_green_and_red_cases():
     cur = current_frame([
         dict(duid='B1', usable_mw=50.0, usable_mwh=100.0, reg_mw=50.0, reg_mwh=100.0, status='measured'),
         dict(duid='B2', usable_mw=90.0, usable_mwh=190.0, reg_mw=100.0, reg_mwh=200.0, status='measured')])
-    runs_ok = pd.DataFrame({'duid': ['B1', 'B2'], 'start': pd.Timestamp('2025-02-10'),
-                            'end': pd.Timestamp('2025-02-10 02:00'), 'n': 24,
-                            'energy_mwh': [100.0, 150.0], 'month': pd.Timestamp('2025-02-01')})
-    res = bc.validate(cur, ['B1', 'B2'], runs_ok)
+    res = bc.validate(cur, ['B1', 'B2'])
     assert bc.gate_passed(res), res
-    runs_bad = runs_ok.copy()
-    runs_bad.loc[0, 'energy_mwh'] = 140.0
-    res = bc.validate(cur, ['B1', 'B2'], runs_bad)
-    assert _gate_names(res)['3 single-discharge bound'] == 'red'
-    assert 'B1' in dict((n, d) for n, _, d in res)['3 single-discharge bound']
+    # run_exceeds_es on 1 of 2 measured units (50%) -> red, unit named
+    flagged = cur.copy()
+    flagged.loc[0, 'flags'] = 'run_exceeds_es'
+    res = bc.validate(flagged, ['B1', 'B2'])
+    assert _gate_names(res)['3 run_exceeds_es fraction'] == 'red'
+    assert 'B1' in dict((n, d) for n, _, d in res)['3 run_exceeds_es fraction']
     assert not bc.gate_passed(res)
+    # 1 of 10 measured (10%) -> green
+    many = current_frame([dict(duid=f'M{i}', usable_mw=50.0, usable_mwh=100.0, reg_mw=50.0,
+                               reg_mwh=100.0, status='measured') for i in range(10)])
+    many.loc[0, 'flags'] = 'run_exceeds_es'
+    ok = bc.validate(many, list(many['duid']))
+    assert _gate_names(ok)['3 run_exceeds_es fraction'] == 'green'
+    assert 'M0' in dict((n, d) for n, _, d in ok)['3 run_exceeds_es fraction']
     # missing coverage
-    assert _gate_names(bc.validate(cur, ['B1', 'B2', 'B3'], runs_ok))['1 coverage'] == 'red'
+    assert _gate_names(bc.validate(cur, ['B1', 'B2', 'B3']))['1 coverage'] == 'red'
     # negative
     neg = cur.copy()
     neg.loc[0, 'usable_mwh'] = -1.0
-    assert _gate_names(bc.validate(neg, ['B1', 'B2'], runs_ok))['2 no negative/NaN'] == 'red'
+    assert _gate_names(bc.validate(neg, ['B1', 'B2']))['2 no negative/NaN'] == 'red'
     # fleet median
     low = cur.copy()
     low['usable_mwh'] = [50.0, 100.0]
-    assert _gate_names(bc.validate(low, ['B1', 'B2'], runs_ok))['4 fleet median usable/reg MWh'] == 'red'
+    assert _gate_names(bc.validate(low, ['B1', 'B2']))['4 fleet median usable/reg MWh'] == 'red'
     # fallback fraction
     fb = cur.copy()
     fb['status'] = 'registered_fallback'
-    assert _gate_names(bc.validate(fb, ['B1', 'B2'], runs_ok))['5 fallback fraction'] == 'red'
-
-
-def test_single_discharge_checks_only_basis_and_two_prior_months():
-    cur = current_frame([dict(duid='B1', usable_mw=50.0, usable_mwh=100.0, reg_mw=50.0, reg_mwh=100.0,
-                              status='measured', basis_month=pd.Timestamp('2025-06-01'))])
-    runs = pd.DataFrame({'duid': ['B1', 'B1'], 'start': pd.Timestamp('2025-01-10'),
-                         'end': pd.Timestamp('2025-01-10'), 'n': 24, 'energy_mwh': [500.0, 90.0],
-                         'month': pd.to_datetime(['2025-03-01', '2025-04-01'])})
-    assert _gate_names(bc.validate(cur, ['B1'], runs))['3 single-discharge bound'] == 'green'
-    runs.loc[0, 'month'] = pd.Timestamp('2025-05-01')
-    assert _gate_names(bc.validate(cur, ['B1'], runs))['3 single-discharge bound'] == 'red'
+    assert _gate_names(bc.validate(fb, ['B1', 'B2']))['5 fallback fraction'] == 'red'
 
 
 # ------------------------------------------------------------------ end to end
@@ -453,7 +497,7 @@ def test_end_to_end_red_gate_writes_tables_but_not_mapping(tmp_path, capsys):
     read, write, bids = build_dbs(tmp_path, bad_run=True)
     assert run_script(tmp_path, read, write, bids) == 0
     out = capsys.readouterr().out
-    assert '\U0001F534 3 single-discharge bound' in out
+    assert '\U0001F534 3 run_exceeds_es fraction' in out
     c = duckdb.connect(str(write))
     assert c.execute('SELECT count(*) FROM battery_capacity').fetchone()[0] == 2
     cols = {r[0] for r in c.execute('DESCRIBE duid_mapping').fetchall()}

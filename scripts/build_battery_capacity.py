@@ -57,8 +57,8 @@ def read_mapping(path):
 
 
 def compute(reg, duids, bids_db, aemo_read_db, log=print):
-    """Monthly stats and longest discharge runs for duids, in batches (the data is large)."""
-    monthly, runs = [], []
+    """Monthly stats for duids, in batches (the data is large)."""
+    monthly = []
     bcon = _read_only(bids_db)
     scon = _read_only(aemo_read_db)
     try:
@@ -74,13 +74,12 @@ def compute(reg, duids, bids_db, aemo_read_db, log=print):
                               [batch, lo.to_pydatetime(), hi.to_pydatetime()]).df()
             log(f'  {", ".join(batch)}: {len(bu):,} battery rows, {len(sc):,} scada rows')
             monthly.append(bc.monthly_stats(bu, sc, reg))
-            runs.append(bc.longest_runs(bc.discharge_runs(sc)))
     finally:
         bcon.close()
         scon.close()
     if not monthly:
-        return pd.DataFrame(columns=bc.MONTHLY_COLS + ['operating_from']), pd.DataFrame()
-    return pd.concat(monthly, ignore_index=True), pd.concat(runs, ignore_index=True)
+        return pd.DataFrame(columns=bc.MONTHLY_COLS + ['operating_from'])
+    return pd.concat(monthly, ignore_index=True)
 
 
 def duids_with_data(bids_db):
@@ -188,9 +187,9 @@ def main(argv=None):
     battery_duids = sorted(set(mapping['duid']) & with_data)
     print(f'{len(set(mapping["duid"]))} battery DUIDs in duid_mapping, '
           f'{len(battery_duids)} with battery_unit5 rows')
-    monthly, runs = compute(reg, battery_duids, args.bids_db, args.aemo_read_db)
+    monthly = compute(reg, battery_duids, args.bids_db, args.aemo_read_db)
     current = bc.current_values(monthly, reg)
-    gate = bc.validate(current, battery_duids, runs)
+    gate = bc.validate(current, battery_duids)
 
     con = None
     if not args.dry_run:
@@ -204,9 +203,9 @@ def main(argv=None):
         if not (a.fillna(-1).round(6).equals(b.fillna(-1).round(6))):
             print('Registered values in the write DB differ from the read replica; recomputing.')
             reg = wreg
-            monthly, runs = compute(reg, battery_duids, args.bids_db, args.aemo_read_db)
+            monthly = compute(reg, battery_duids, args.bids_db, args.aemo_read_db)
             current = bc.current_values(monthly, reg)
-            gate = bc.validate(current, battery_duids, runs)
+            gate = bc.validate(current, battery_duids)
 
     print()
     print(summary_text(current, gate))

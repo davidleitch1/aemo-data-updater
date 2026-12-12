@@ -26,16 +26,19 @@ OPERATING_WINDOW_MIN = 10
 MIN_OPERATING_DAYS_MONTH = 10
 ES_HI_Q, ES_LO_Q = 0.995, 0.005
 MW_OFFER_Q = 0.90
-ES_CLAMP = 1.15
+ES_ABOVE_REG = 1.15      # flag threshold only; the measured value is kept
+RUN_EXCEEDS_ES = 1.05
+MAX_RUN_EXCEEDS_FRACTION = 0.15
 MW_CLAMP = 1.05
 ETA_BOUNDS = (0.85, 1.20)
 ETA_MIN_INTERVALS = 288
 DISCHARGE_MW_MIN = 1.0
 
 MONTHLY_COLS = ['duid', 'month', 'data_days', 'operating_days', 'es_hi', 'es_lo', 'es_range',
-                'mw_offer', 'eta_dis', 'status', 'usable_mw', 'usable_mwh', 'reg_mw', 'reg_mwh',
+                'max_run_mwh', 'es_range_roll', 'max_run_roll', 'mw_offer', 'eta_dis', 'status', 'usable_mw', 'usable_mwh', 'reg_mw', 'reg_mwh',
                 'flags']
-CURRENT_COLS = ['duid', 'usable_mw', 'usable_mwh', 'reg_mw', 'reg_mwh', 'eta_dis',
+CURRENT_COLS = ['duid', 'usable_mw', 'usable_mwh', 'reg_mw', 'reg_mwh', 'es_range_roll',
+                'max_run_roll', 'eta_dis',
                 'operating_from', 'status', 'flags', 'basis_month', 'built_at']
 
 
@@ -171,6 +174,12 @@ def monthly_stats(bu, scada, reg):
         m = m.merge(parts[['duid', 'month', 'eta_dis']], on=['duid', 'month'], how='left')
     else:
         m['eta_dis'] = np.nan
+    mr = longest_runs(discharge_runs(scada))
+    if len(mr):
+        m = m.merge(mr[['duid', 'month', 'energy_mwh']].rename(columns={'energy_mwh': 'max_run_mwh'}),
+                    on=['duid', 'month'], how='left')
+    else:
+        m['max_run_mwh'] = np.nan
     m = m.merge(reg[['duid', 'reg_mw', 'reg_mwh']].drop_duplicates('duid'), on='duid', how='left')
     m['operating_from'] = m['duid'].map(opf)
     m['operating_days'] = m['operating_days'].astype(int)
@@ -178,45 +187,62 @@ def monthly_stats(bu, scada, reg):
     return m
 
 
+def _max_ignore_nan(vals):
+    vals = [v for v in vals if not _isnan(v)]
+    return max(vals) if vals else np.nan
+
+
 def classify_and_roll(m):
-    """Add status, usable_mw, usable_mwh and flags (needs operating_from, reg_*, es_range, mw_offer)."""
+    """Add status, rolling es_range / max_run, usable_mw, usable_mwh and flags.
+
+    Needs operating_from, reg_*, es_range, mw_offer; max_run_mwh is optional.
+    Operating month: usable_mwh = max(rolling-3-operating-month max of es_range, same for max_run_mwh).
+    Flags: run_exceeds_es when the rolling max run > 1.05 x rolling es_range;
+    es_above_registered when usable_mwh > 1.15 x reg_mwh (value is NOT clamped).
+    """
     m = m.sort_values(['duid', 'month']).reset_index(drop=True)
-    status, umw, umwh, flags = [], [], [], []
+    if 'max_run_mwh' not in m:
+        m['max_run_mwh'] = np.nan
+    out = {k: [] for k in ('status', 'usable_mw', 'usable_mwh', 'flags', 'es_range_roll', 'max_run_roll')}
     for duid, g in m.groupby('duid', sort=False):
-        rows = {}   # month -> es_range for operating months
-        last_mw = last_mwh = np.nan
-        last_flags = ''
+        es_by, run_by = {}, {}    # operating months only
+        last = dict(mw=np.nan, mwh=np.nan, flags='', es=np.nan, run=np.nan)
         for r in g.itertuples():
             opf = r.operating_from
             mflags = []
+            es_roll = run_roll = np.nan
             if pd.isna(opf) or _month_end(r.month) < opf:
                 st, mw, mwh = 'commissioning', np.nan, np.nan
             elif r.operating_days >= MIN_OPERATING_DAYS_MONTH:
                 st = 'operating'
-                rows[r.month] = r.es_range
-                cands = [rows[k] for k in (_month_add(r.month, -2), _month_add(r.month, -1), r.month)
-                         if k in rows and not _isnan(rows[k])]
-                mwh = max(cands) if cands else np.nan
+                es_by[r.month] = r.es_range
+                run_by[r.month] = r.max_run_mwh
+                win = [_month_add(r.month, -2), _month_add(r.month, -1), r.month]
+                es_roll = _max_ignore_nan([es_by[k] for k in win if k in es_by])
+                run_roll = _max_ignore_nan([run_by[k] for k in win if k in run_by])
+                mwh = _max_ignore_nan([es_roll, run_roll])
                 mw = r.mw_offer
                 if not _isnan(mw) and not _isnan(r.reg_mw) and r.reg_mw > 0:
                     mw = min(mw, MW_CLAMP * r.reg_mw)
+                if not _isnan(run_roll) and not _isnan(es_roll) and run_roll > RUN_EXCEEDS_ES * es_roll:
+                    mflags.append('run_exceeds_es')
                 if not _isnan(mwh) and not _isnan(r.reg_mwh) and r.reg_mwh > 0 \
-                        and mwh > ES_CLAMP * r.reg_mwh:
-                    mwh = r.reg_mwh
+                        and mwh > ES_ABOVE_REG * r.reg_mwh:
                     mflags.append('es_above_registered')
-                last_mw, last_mwh, last_flags = mw, mwh, ','.join(mflags)
+                last = dict(mw=mw, mwh=mwh, flags=','.join(mflags), es=es_roll, run=run_roll)
             else:
-                st, mw, mwh = 'low_use', last_mw, last_mwh
-                if last_flags:
-                    mflags.append(last_flags)
-            status.append(st)
-            umw.append(mw)
-            umwh.append(mwh)
-            flags.append(','.join(mflags))
-    m['status'] = status
-    m['usable_mw'] = umw
-    m['usable_mwh'] = umwh
-    m['flags'] = flags
+                st, mw, mwh = 'low_use', last['mw'], last['mwh']
+                es_roll, run_roll = last['es'], last['run']
+                if last['flags']:
+                    mflags.append(last['flags'])
+            out['status'].append(st)
+            out['usable_mw'].append(mw)
+            out['usable_mwh'].append(mwh)
+            out['flags'].append(','.join(mflags))
+            out['es_range_roll'].append(es_roll)
+            out['max_run_roll'].append(run_roll)
+    for k, v in out.items():
+        m[k] = v
     return m
 
 
@@ -234,6 +260,7 @@ def current_values(monthly, reg, built_at=None):
         ok = g[g['status'].isin(['operating', 'low_use']) & g['usable_mwh'].notna()
                & g['usable_mw'].notna()].sort_values('month')
         flags = []
+        es_roll = run_roll = np.nan
         if ok.empty:
             status, mw, mwh, basis, eta = 'commissioning', reg_mw, reg_mwh, pd.NaT, np.nan
             eta_all = g.sort_values('month')['eta_dis'].dropna()
@@ -241,14 +268,21 @@ def current_values(monthly, reg, built_at=None):
         else:
             last = ok.iloc[-1]
             mw, mwh, basis, eta = last['usable_mw'], last['usable_mwh'], last['month'], last['eta_dis']
+            es_roll, run_roll = last['es_range_roll'], last['max_run_roll']
             status = 'measured'
             if last['flags']:
                 flags.extend(last['flags'].split(','))
             if not _isnan(eta) and not (ETA_BOUNDS[0] <= eta <= ETA_BOUNDS[1]):
+                # stored energy is unreliable: registered MWh, unless a demonstrated run is larger
                 status = 'registered_fallback'
+                flags = [f for f in flags if f not in ('run_exceeds_es', 'es_above_registered')]
                 flags.append('es_unreliable')
-                if not _isnan(reg_mwh):
-                    mwh = reg_mwh
+                fb = _max_ignore_nan([reg_mwh, run_roll])
+                if not _isnan(fb):
+                    mwh = fb
+                if not _isnan(mwh) and not _isnan(reg_mwh) and reg_mwh > 0 \
+                        and mwh > ES_ABOVE_REG * reg_mwh:
+                    flags.append('es_above_registered')
         if status != 'commissioning':
             if not _isnan(mwh) and not _isnan(reg_mwh) and mwh < 0.7 * reg_mwh:
                 flags.append('mwh_below_70pct')
@@ -256,7 +290,7 @@ def current_values(monthly, reg, built_at=None):
                 flags.append('mw_below_90pct')
         flags = list(dict.fromkeys(flags))
         rows.append(dict(duid=duid, usable_mw=mw, usable_mwh=mwh, reg_mw=reg_mw, reg_mwh=reg_mwh,
-                         eta_dis=eta, operating_from=opf, status=status, flags=','.join(flags),
+                         es_range_roll=es_roll, max_run_roll=run_roll, eta_dis=eta, operating_from=opf, status=status, flags=','.join(flags),
                          basis_month=basis, built_at=built_at))
     return pd.DataFrame(rows, columns=CURRENT_COLS)
 
@@ -297,7 +331,7 @@ def longest_runs(runs):
     return runs.loc[idx].reset_index(drop=True)
 
 
-def validate(current, battery_duids_with_data, runs, tol_single=1.05):
+def validate(current, battery_duids_with_data):
     """Validation gate. Returns list of (name, 'green'|'red', detail)."""
     out = []
     cur = current.copy()
@@ -317,30 +351,14 @@ def validate(current, battery_duids_with_data, runs, tol_single=1.05):
                 f'{len(bad)} bad rows: {", ".join(bad["duid"].tolist()[:15])}' if len(bad) else
                 f'{len(chk)} measured/fallback rows clean'))
 
-    # 3 single-discharge bound
+    # 3 demonstrated discharge exceeding the stored-energy range
     meas = cur[cur['status'] == 'measured']
-    offenders = []
-    if len(runs) and len(meas):
-        lr = longest_runs(runs)
-        for r in meas.itertuples():
-            if pd.isna(r.basis_month) or _isnan(r.usable_mwh):
-                continue
-            months = {_month_add(r.basis_month, -k) for k in (0, 1, 2)}
-            rr = lr[(lr['duid'] == r.duid) & lr['month'].isin(months)]
-            if rr.empty:
-                continue
-            best = rr.loc[rr['energy_mwh'].idxmax()]
-            if best['energy_mwh'] > tol_single * r.usable_mwh:
-                offenders.append((best['energy_mwh'] / r.usable_mwh, r.duid,
-                                  best['energy_mwh'], r.usable_mwh))
-    offenders.sort(reverse=True)
-    if offenders:
-        detail = '; '.join(f'{d} run {e:.0f} MWh vs usable {u:.0f} ({ratio:.2f}x)'
-                           for ratio, d, e, u in offenders[:8])
-        out.append(('3 single-discharge bound', 'red', f'{len(offenders)} units exceed: {detail}'))
-    else:
-        out.append(('3 single-discharge bound', 'green',
-                    f'longest discharge <= {tol_single}x usable for all {len(meas)} measured units'))
+    ex = meas[meas['flags'].fillna('').str.contains('run_exceeds_es')]
+    frac = len(ex) / len(meas) if len(meas) else 0.0
+    names = ', '.join(ex['duid'].tolist())
+    out.append(('3 run_exceeds_es fraction', 'green' if frac <= MAX_RUN_EXCEEDS_FRACTION else 'red',
+                f'{len(ex)} of {len(meas)} measured units ({frac:.0%}, allowed <= 15%)'
+                + (f': {names}' if names else '')))
 
     # 4 fleet median
     m = meas[meas['reg_mwh'] > 0]
@@ -397,20 +415,21 @@ def write_capacity_tables(con, monthly, current):
         con.execute('DROP TABLE IF EXISTS battery_capacity_monthly')
         con.execute("""CREATE TABLE battery_capacity_monthly (
             duid VARCHAR, month DATE, data_days INTEGER, operating_days INTEGER,
-            es_hi DOUBLE, es_lo DOUBLE, es_range DOUBLE, mw_offer DOUBLE, eta_dis DOUBLE,
+            es_hi DOUBLE, es_lo DOUBLE, es_range DOUBLE, max_run_mwh DOUBLE,
+            es_range_roll DOUBLE, max_run_roll DOUBLE, mw_offer DOUBLE, eta_dis DOUBLE,
             status VARCHAR, usable_mw DOUBLE, usable_mwh DOUBLE, reg_mw DOUBLE, reg_mwh DOUBLE,
             flags VARCHAR)""")
         con.execute("""INSERT INTO battery_capacity_monthly
             SELECT duid, CAST(month AS DATE), data_days, operating_days, es_hi, es_lo, es_range,
-                   mw_offer, eta_dis, status, usable_mw, usable_mwh, reg_mw, reg_mwh, flags
+                   max_run_mwh, es_range_roll, max_run_roll, mw_offer, eta_dis, status, usable_mw, usable_mwh, reg_mw, reg_mwh, flags
             FROM _bcm""")
         con.execute('DROP TABLE IF EXISTS battery_capacity')
         con.execute("""CREATE TABLE battery_capacity (
             duid VARCHAR, usable_mw DOUBLE, usable_mwh DOUBLE, reg_mw DOUBLE, reg_mwh DOUBLE,
-            eta_dis DOUBLE, operating_from DATE, status VARCHAR, flags VARCHAR,
+            es_range_roll DOUBLE, max_run_roll DOUBLE, eta_dis DOUBLE, operating_from DATE, status VARCHAR, flags VARCHAR,
             basis_month DATE, built_at TIMESTAMP)""")
         con.execute("""INSERT INTO battery_capacity
-            SELECT duid, usable_mw, usable_mwh, reg_mw, reg_mwh, eta_dis,
+            SELECT duid, usable_mw, usable_mwh, reg_mw, reg_mwh, es_range_roll, max_run_roll, eta_dis,
                    CAST(operating_from AS DATE), status, flags, CAST(basis_month AS DATE), built_at
             FROM _bcc""")
         con.execute('COMMIT')
