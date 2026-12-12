@@ -407,6 +407,125 @@ def test_apply_plan_rolls_back_everything_on_error(tmp_path):
     con.close()
 
 
+# ------------------------------------------------------------------ registered columns (measured batteries)
+
+REG_MAP_COLS = ['region', 'site name', 'owner', 'duid', 'capacity_mw', 'storage_mwh', 'fuel',
+                'capacity_mw_registered', 'storage_mwh_registered']
+
+
+def reg_mapping(rows):
+    return pd.DataFrame(rows, columns=REG_MAP_COLS)
+
+
+def reg_plan(rows, active=()):
+    return dr.build_plan(reg_mapping(rows), make_ref(**TODAY_REF), set(active))
+
+
+# MLB01 register: Max Cap 210 MW, storage 400 MWh
+def test_measured_battery_capacity_compares_against_registered_column():
+    m = [('VIC1', 'Melb Batt', 'Melco', 'MLB01', 75.0, 400.0, 'Battery Storage', 210.0, 400.0)]
+    assert reg_plan(m, ['MLB01']).conflicts == []
+
+
+def test_measured_battery_without_registered_column_still_conflicts_on_capacity():
+    m = [('VIC1', 'Melb Batt', 'Melco', 'MLB01', 75.0, 400.0, 'Battery Storage')]
+    assert [x['kind'] for x in plan_for(m, ['MLB01']).conflicts] == ['capacity']
+
+
+def test_measured_battery_storage_compares_against_registered_column():
+    m = [('VIC1', 'Melb Batt', 'Melco', 'MLB01', 210.0, 150.0, 'Battery Storage', 210.0, 400.0)]
+    assert reg_plan(m, ['MLB01']).conflicts == []
+    m = [('VIC1', 'Melb Batt', 'Melco', 'MLB01', 210.0, 400.0, 'Battery Storage', 210.0, 150.0)]
+    assert [x['kind'] for x in reg_plan(m, ['MLB01']).conflicts] == ['storage']
+    m = [('VIC1', 'Melb Batt', 'Melco', 'MLB01', 210.0, 150.0, 'Battery Storage')]
+    assert [x['kind'] for x in plan_for(m, ['MLB01']).conflicts] == ['storage']
+
+
+def test_registered_column_that_disagrees_with_register_conflicts():
+    m = [('VIC1', 'Melb Batt', 'Melco', 'MLB01', 75.0, 400.0, 'Battery Storage', 50.0, 400.0)]
+    assert [x['kind'] for x in reg_plan(m, ['MLB01']).conflicts] == ['capacity']
+
+
+def test_null_registered_values_fall_back_to_measured_columns():
+    m = [('VIC1', 'Melb Batt', 'Melco', 'MLB01', 75.0, 400.0, 'Battery Storage', np.nan, np.nan)]
+    assert [x['kind'] for x in reg_plan(m, ['MLB01']).conflicts] == ['capacity']
+
+
+def test_battery_null_registered_columns_filled_from_reference():
+    m = [('VIC1', 'Melb Batt', 'Melco', 'MLB01', 75.0, 150.0, 'Battery Storage', np.nan, 0.0)]
+    plan = reg_plan(m)
+    assert plan.fills['MLB01'] == {'capacity_mw_registered': 210.0, 'storage_mwh_registered': 400.0}
+    assert 'capacity_mw' not in plan.fills['MLB01'] and 'storage_mwh' not in plan.fills['MLB01']
+    e = edits_of(plan, 'MLB01')
+    assert e['capacity_mw_registered']['action'] == 'fill' and e['capacity_mw_registered']['new'] == 210.0
+
+
+def test_blank_capacity_fill_also_fills_registered():
+    m = [('VIC1', 'Melb Batt', 'Melco', 'MLB01', 0.0, 0.0, 'Battery Storage', np.nan, np.nan)]
+    f = reg_plan(m).fills['MLB01']
+    assert f == {'capacity_mw': 210.0, 'storage_mwh': 400.0,
+                 'capacity_mw_registered': 210.0, 'storage_mwh_registered': 400.0}
+
+
+def test_populated_registered_values_not_overwritten():
+    m = [('VIC1', 'Melb Batt', 'Melco', 'MLB01', 75.0, 150.0, 'Battery Storage', 205.0, 390.0)]
+    assert 'MLB01' not in reg_plan(m).fills
+
+
+def test_non_battery_rows_unaffected_by_registered_columns():
+    m = [('VIC1', 'Acdc', 'Acdc Co', 'ACDC1', 100.0, 0.0, 'Solar', np.nan, np.nan)]
+    plan = reg_plan(m, ['ACDC1'])
+    assert plan.fills == {} and plan.conflicts == []
+    m = [('VIC1', 'Acdc', 'Acdc Co', 'ACDC1', 130.0, 0.0, 'Solar', 130.0, np.nan)]
+    assert [x['kind'] for x in reg_plan(m, ['ACDC1']).conflicts] == ['capacity']
+
+
+def make_reg_db(path, rows=()):
+    con = make_db(path, [])
+    con.execute('ALTER TABLE duid_mapping ADD COLUMN capacity_mw_registered DOUBLE')
+    con.execute('ALTER TABLE duid_mapping ADD COLUMN storage_mwh_registered DOUBLE')
+    for r in rows:
+        con.execute('INSERT INTO duid_mapping VALUES (?,?,?,?,?,?,?,?,?)', list(r))
+    return con
+
+
+def test_apply_plan_battery_insert_populates_registered_columns(tmp_path):
+    con = make_reg_db(tmp_path / 't.duckdb')
+    current = con.execute('SELECT * FROM duid_mapping').df()
+    plan = dr.build_plan(current, make_ref(**TODAY_REF), {'MLB01', 'NEW1'})
+    dr.apply_plan(con, plan)
+    got = con.execute('SELECT * FROM duid_mapping').df().set_index('duid')
+    assert got.loc['MLB01', 'capacity_mw_registered'] == 210.0
+    assert got.loc['MLB01', 'storage_mwh_registered'] == 400.0
+    assert pd.isna(got.loc['NEW1', 'capacity_mw_registered'])
+    assert pd.isna(got.loc['NEW1', 'storage_mwh_registered'])
+    fields = {e['field'] for e in plan.edits if e['duid'] == 'MLB01'}
+    assert {'capacity_mw_registered', 'storage_mwh_registered'} <= fields
+    assert 'capacity_mw_registered' not in {e['field'] for e in plan.edits if e['duid'] == 'NEW1'}
+    con.close()
+
+
+def test_apply_plan_fills_registered_columns(tmp_path):
+    con = make_reg_db(tmp_path / 't.duckdb', [
+        ('VIC1', 'Melb Batt', 'Melco', 'MLB01', 75.0, 150.0, 'Battery Storage', None, None)])
+    current = con.execute('SELECT * FROM duid_mapping').df()
+    dr.apply_plan(con, dr.build_plan(current, make_ref(**TODAY_REF), set()))
+    assert con.execute('SELECT capacity_mw, storage_mwh, capacity_mw_registered, '
+                       'storage_mwh_registered FROM duid_mapping').fetchall() == [(75.0, 150.0, 210.0, 400.0)]
+    con.close()
+
+
+def test_apply_plan_battery_insert_without_registered_columns(tmp_path):
+    con = make_db(tmp_path / 't.duckdb', [])
+    current = con.execute('SELECT * FROM duid_mapping').df()
+    plan = dr.build_plan(current, make_ref(**TODAY_REF), {'MLB01'})
+    dr.apply_plan(con, plan)
+    assert con.execute('SELECT duid, capacity_mw, storage_mwh FROM duid_mapping').fetchall() == \
+        [('MLB01', 210.0, 400.0)]
+    assert not any(e['field'].endswith('_registered') for e in plan.edits)
+    con.close()
+
+
 def test_connect_with_retry_retries_on_io_error(tmp_path, monkeypatch):
     calls = {'n': 0}
     real = duckdb.connect
