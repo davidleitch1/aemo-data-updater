@@ -525,38 +525,47 @@ class UnifiedAEMOCollector:
         logger.info(f"Collected {len(vol)} bid-volume rows, {len(price)} bid-price rows")
         return vol, price
 
-    def collect_bid_dispatch(self) -> pd.DataFrame:
-        """Collect per-DUID TOTALCLEARED from Next_Day_Dispatch (all DUIDs).
+    def collect_bid_dispatch(self) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Collect (dispatch_df, battery_df) from Next_Day_Dispatch, one parse per file.
 
-        Separate from curtailment5 (which keeps only wind/solar). Used to cap
-        bidstacks at cleared volume and for the BESS tab. Daily cadence.
+        dispatch_df: per-DUID TOTALCLEARED for all DUIDs (separate from curtailment5,
+        which keeps only wind/solar); used to cap bidstacks and for the BESS tab.
+        battery_df: per-battery IESS fields (battery_unit5). Daily cadence.
         """
-        from .bids_parser import parse_dispatch_totalcleared, DISPATCH_COLUMNS
+        from .bids_parser import (parse_dispatch_unit_solution, DISPATCH_COLUMNS,
+                                  BATTERY_COLUMNS)
 
         url = self.current_urls['curtailment5']  # CURRENT/Next_Day_Dispatch/
         files = self.get_latest_files(url, 'PUBLIC_NEXT_DAY_DISPATCH_')
         new_files = [f for f in files if f not in self.last_files['bid_dispatch']]
 
+        empty = (pd.DataFrame(columns=DISPATCH_COLUMNS), pd.DataFrame(columns=BATTERY_COLUMNS))
         if not new_files:
-            return pd.DataFrame(columns=DISPATCH_COLUMNS)
+            return empty
 
-        frames, processed = [], []
+        frames, bat_frames, processed = [], [], []
         for filename in new_files[-self.max_bid_files_per_cycle:]:
             content = self._download_zip_csv_bytes(url, filename)
             if content is None:
                 continue
-            frames.append(parse_dispatch_totalcleared(content))
+            d, b = parse_dispatch_unit_solution(content)
+            frames.append(d)
+            bat_frames.append(b)
             processed.append(filename)
 
         self.last_files['bid_dispatch'].update(processed)
 
         if not frames:
-            return pd.DataFrame(columns=DISPATCH_COLUMNS)
+            return empty
         df = pd.concat(frames, ignore_index=True)
         if not df.empty:
             df = df.drop_duplicates(['settlementdate', 'duid'], keep='last').reset_index(drop=True)
-        logger.info(f"Collected {len(df)} bid-dispatch (TOTALCLEARED) rows")
-        return df
+        bat = pd.concat(bat_frames, ignore_index=True)
+        if not bat.empty:
+            bat = bat.drop_duplicates(['settlementdate', 'duid'], keep='last').reset_index(drop=True)
+        logger.info(f"Collected {len(df)} bid-dispatch (TOTALCLEARED) rows, "
+                    f"{len(bat)} battery_unit5 rows")
+        return df, bat
 
     def collect_5min_prices(self) -> pd.DataFrame:
         """Collect 5-minute price data"""

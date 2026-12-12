@@ -35,14 +35,22 @@ CREATE_DISPATCH_SQL = (
     "    settlementdate TIMESTAMP,\n    duid VARCHAR,\n    totalcleared DOUBLE\n)"
 )
 
+CREATE_BATTERY_SQL = (
+    "CREATE TABLE IF NOT EXISTS battery_unit5 (\n"
+    "    settlementdate TIMESTAMP,\n    duid VARCHAR,\n    totalcleared DOUBLE,\n"
+    "    availability DOUBLE,\n    initial_energy_storage DOUBLE,\n"
+    "    energy_storage DOUBLE,\n    min_availability DOUBLE\n)"
+)
+
 DISPATCH_KEYS: List[str] = ["settlementdate", "duid"]
 
 
 def ensure_bids_tables(conn) -> None:
-    """Create bid_volume5, bid_price_bands and bid_dispatch if they don't exist."""
+    """Create bid_volume5, bid_price_bands, bid_dispatch and battery_unit5 if they don't exist."""
     conn.execute(CREATE_VOLUME_SQL)
     conn.execute(CREATE_PRICE_SQL)
     conn.execute(CREATE_DISPATCH_SQL)
+    conn.execute(CREATE_BATTERY_SQL)
 
 
 def _merge(conn, table: str, df: Optional[pd.DataFrame], keys: List[str]) -> int:
@@ -80,3 +88,9 @@ def merge_dispatch(conn, dispatch_df: Optional[pd.DataFrame]) -> int:
     """Merge per-DUID TOTALCLEARED into bid_dispatch. Returns row count."""
     ensure_bids_tables(conn)
     return _merge(conn, "bid_dispatch", dispatch_df, DISPATCH_KEYS)
+
+
+def merge_battery(conn, df: Optional[pd.DataFrame]) -> int:
+    """Merge per-battery dispatch fields into battery_unit5. Returns row count."""
+    ensure_bids_tables(conn)
+    return _merge(conn, "battery_unit5", df, DISPATCH_KEYS)

@@ -135,16 +135,37 @@ def parse_bids(content: bytes) -> tuple[pd.DataFrame, pd.DataFrame]:
 DISPATCH_COLUMNS = ["settlementdate", "duid", "totalcleared"]
 
 
-def parse_dispatch_totalcleared(content: bytes) -> pd.DataFrame:
-    """Parse DISPATCH.UNIT_SOLUTION (Next_Day_Dispatch) -> per-DUID TOTALCLEARED.
+BATTERY_COLUMNS = [
+    "settlementdate", "duid", "totalcleared", "availability",
+    "initial_energy_storage", "energy_storage", "min_availability",
+]
+_BATTERY_SRC = {
+    "totalcleared": "TOTALCLEARED",
+    "availability": "AVAILABILITY",
+    "initial_energy_storage": "INITIAL_ENERGY_STORAGE",
+    "energy_storage": "ENERGY_STORAGE",
+    "min_availability": "MIN_AVAILABILITY",
+}
 
-    Cleared MW for ALL DUIDs (the collector's curtailment5 keeps only wind/solar),
-    used to cap bidstacks at dispatched volume and for the BESS tab. Keeps only
-    non-intervention (INTERVENTION=0) rows.
+
+def _num(raw: pd.DataFrame, col: str) -> pd.Series:
+    if col not in raw.columns:
+        return pd.Series(float("nan"), index=raw.index, dtype="float64")
+    return pd.to_numeric(raw[col], errors="coerce").astype("float64")
+
+
+def parse_dispatch_unit_solution(content: bytes) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Parse DISPATCH.UNIT_SOLUTION once -> (dispatch_df, battery_df).
+
+    dispatch_df: per-DUID TOTALCLEARED for all DUIDs (DISPATCH_COLUMNS).
+    battery_df: BATTERY_COLUMNS for units with a non-blank ENERGY_STORAGE (bidirectional
+    units; the IESS columns exist in files from mid-2024). Empty if the header lacks it.
+    Both keep only INTERVENTION=0 rows, deduped on (settlementdate, duid), last row wins.
     """
     raw = _read_mms_table(content, "UNIT_SOLUTION")
     if raw.empty:
-        return pd.DataFrame(columns=DISPATCH_COLUMNS)
+        return (pd.DataFrame(columns=DISPATCH_COLUMNS),
+                pd.DataFrame(columns=BATTERY_COLUMNS))
 
     if "INTERVENTION" in raw.columns:
         raw = raw[raw["INTERVENTION"].astype(str).str.strip().isin(["0", "0.0"])]
@@ -152,7 +173,35 @@ def parse_dispatch_totalcleared(content: bytes) -> pd.DataFrame:
     out = pd.DataFrame()
     out["settlementdate"] = _to_dt(raw["SETTLEMENTDATE"])
     out["duid"] = raw["DUID"].astype(str).str.strip()
-    out["totalcleared"] = pd.to_numeric(raw["TOTALCLEARED"], errors="coerce").astype("float64")
-    out = out.dropna(subset=["settlementdate", "duid"])
-    out = out.drop_duplicates(["settlementdate", "duid"], keep="last").reset_index(drop=True)
-    return out[DISPATCH_COLUMNS]
+    out["totalcleared"] = _num(raw, "TOTALCLEARED")
+    dispatch = out.dropna(subset=["settlementdate", "duid"])
+    dispatch = dispatch.drop_duplicates(["settlementdate", "duid"], keep="last")
+    dispatch = dispatch.reset_index(drop=True)[DISPATCH_COLUMNS]
+
+    if "ENERGY_STORAGE" not in raw.columns:
+        return dispatch, pd.DataFrame(columns=BATTERY_COLUMNS)
+
+    bat = raw[raw["ENERGY_STORAGE"].astype(str).str.strip() != ""]
+    b = pd.DataFrame()
+    b["settlementdate"] = _to_dt(bat["SETTLEMENTDATE"])
+    b["duid"] = bat["DUID"].astype(str).str.strip()
+    for col, src in _BATTERY_SRC.items():
+        b[col] = _num(bat, src)
+    b = b.dropna(subset=["settlementdate", "duid"])
+    b = b.drop_duplicates(["settlementdate", "duid"], keep="last").reset_index(drop=True)
+    return dispatch, b[BATTERY_COLUMNS]
+
+
+def parse_dispatch_totalcleared(content: bytes) -> pd.DataFrame:
+    """Parse DISPATCH.UNIT_SOLUTION (Next_Day_Dispatch) -> per-DUID TOTALCLEARED.
+
+    Cleared MW for ALL DUIDs (the collector's curtailment5 keeps only wind/solar),
+    used to cap bidstacks at dispatched volume and for the BESS tab. Keeps only
+    non-intervention (INTERVENTION=0) rows.
+    """
+    return parse_dispatch_unit_solution(content)[0]
+
+
+def parse_dispatch_battery(content: bytes) -> pd.DataFrame:
+    """Per-battery dispatch fields from UNIT_SOLUTION (see parse_dispatch_unit_solution)."""
+    return parse_dispatch_unit_solution(content)[1]

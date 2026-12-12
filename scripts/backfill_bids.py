@@ -14,6 +14,10 @@ re-runs are safe. By default it skips trading days already present.
 Usage (on the collector host, with the venv):
     .venv/bin/python scripts/backfill_bids.py --db /path/bids.duckdb [--months N]
     .venv/bin/python scripts/backfill_bids.py --db ... --current-only
+    .venv/bin/python scripts/backfill_bids.py --db ... --dispatch-only --months 13
+
+--dispatch-only touches only Next_Day_Dispatch (no bid files are listed or downloaded) and
+fills battery_unit5 (and bid_dispatch) for trading days not yet in battery_unit5.
 """
 from __future__ import annotations
 
@@ -35,10 +39,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from aemo_updater.collectors.bids_parser import (  # noqa: E402
     parse_bidperoffer,
     parse_biddayoffer,
-    parse_dispatch_totalcleared,
+    parse_dispatch_unit_solution,
 )
 from aemo_updater.collectors.bids_store import (  # noqa: E402
     ensure_bids_tables,
+    merge_battery,
     merge_bids,
     merge_dispatch,
 )
@@ -90,9 +95,12 @@ def ingest_bids_csv(conn, csv_bytes: bytes) -> dict:
 
 
 def ingest_dispatch_csv(conn, csv_bytes: bytes) -> dict:
-    """Parse one Next_Day_Dispatch CSV and merge TOTALCLEARED into bid_dispatch."""
-    df = parse_dispatch_totalcleared(csv_bytes)
-    return {"bid_dispatch": merge_dispatch(conn, df)}
+    """Parse one Next_Day_Dispatch CSV once; merge bid_dispatch and battery_unit5."""
+    dispatch_df, battery_df = parse_dispatch_unit_solution(csv_bytes)
+    return {
+        "bid_dispatch": merge_dispatch(conn, dispatch_df),
+        "battery_unit5": merge_battery(conn, battery_df),
+    }
 
 
 def _existing_days(conn) -> set:
@@ -101,6 +109,19 @@ def _existing_days(conn) -> set:
     try:
         rows = conn.execute(
             "SELECT DISTINCT strftime(settlementdate, '%Y%m%d') FROM bid_price_bands"
+        ).fetchall()
+        return {r[0] for r in rows}
+    except duckdb.Error:
+        return set()
+
+
+def _existing_battery_days(conn) -> set:
+    """Set of 'YYYYMMDD' trading days present in battery_unit5. A trading day D runs
+    D 04:05 to D+1 04:00, which is also the content of the file named for D."""
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT strftime(settlementdate - INTERVAL '4 hours 5 minutes', '%Y%m%d') "
+            "FROM battery_unit5"
         ).fetchall()
         return {r[0] for r in rows}
     except duckdb.Error:
@@ -139,8 +160,13 @@ _TARGETS = {
 
 
 def backfill(db_path: str, months: Optional[int], current_only: bool,
-             skip_existing: bool = True, target: str = "bids") -> None:
-    cfg = _TARGETS[target]
+             skip_existing: bool = True, target: str = "bids",
+             dispatch_only: bool = False) -> None:
+    if dispatch_only:
+        target = "dispatch"
+    cfg = dict(_TARGETS[target])
+    if dispatch_only:
+        cfg["table"] = "battery_unit5"
     conn = duckdb.connect(db_path)
     conn.execute("PRAGMA force_compression='Dictionary'")
     ensure_bids_tables(conn)
@@ -158,17 +184,24 @@ def backfill(db_path: str, months: Optional[int], current_only: bool,
         "CREATE TABLE IF NOT EXISTS bids_backfill_sources "
         "(name VARCHAR PRIMARY KEY, processed_at TIMESTAMP)"
     )
+    # dispatch-only keys on battery_unit5 days, not on sources already done by a
+    # TOTALCLEARED-only backfill (those files never wrote battery rows).
     done_sources = {
         r[0] for r in conn.execute("SELECT name FROM bids_backfill_sources").fetchall()
-    } if skip_existing else set()
+    } if (skip_existing and not dispatch_only) else set()
     # Per-day skip only for bids (price bands give a clean 1-date-per-file key);
     # dispatch relies on source-level skip + idempotent merge.
     existing = _existing_days(conn) if (skip_existing and cfg["skip_days"]) else set()
+    if dispatch_only and skip_existing:
+        existing = _existing_battery_days(conn)
+    day_skip = (cfg["skip_days"] or dispatch_only) and skip_existing
 
     total_days = 0
     for url, name in sources:
         if name in done_sources:
             continue
+        if dispatch_only and day_skip and url == cfg["current"] and _date_from_name(name) in existing:
+            continue  # daily CURRENT file already in battery_unit5: skip the download
         t0 = time.time()
         blob = download(url, name)
         if blob is None:
@@ -177,10 +210,10 @@ def backfill(db_path: str, months: Optional[int], current_only: bool,
         day_count = 0
         for entry_name, csv_bytes in iter_daily_csv_bytes(blob):
             day = _date_from_name(entry_name)
-            if cfg["skip_days"] and skip_existing and day in existing:
+            if day_skip and day in existing:
                 continue
             counts = cfg["ingest"](conn, csv_bytes)
-            if any(counts.values()):
+            if (counts.get("battery_unit5", 0) if dispatch_only else any(counts.values())):
                 day_count += 1
                 total_days += 1
                 if day:
@@ -209,8 +242,12 @@ def main():
                     help="Re-ingest days already present (default: skip)")
     ap.add_argument("--target", choices=["bids", "dispatch"], default="bids",
                     help="bids = Bidmove_Complete (default); dispatch = Next_Day_Dispatch TOTALCLEARED")
+    ap.add_argument("--dispatch-only", action="store_true",
+                    help="Only Next_Day_Dispatch (no bid files): fill battery_unit5, skipping "
+                         "trading days already in it")
     args = ap.parse_args()
-    backfill(args.db, args.months, args.current_only, not args.no_skip_existing, args.target)
+    backfill(args.db, args.months, args.current_only, not args.no_skip_existing,
+             args.target, args.dispatch_only)
 
 
 if __name__ == "__main__":
