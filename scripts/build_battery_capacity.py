@@ -167,6 +167,17 @@ def send_email(subject, body_html):
 
 # ------------------------------------------------------------------ main
 
+def should_email(policy, gate_green, today):
+    """always: every run. red: only when the gate is red. red-or-sunday: red, or any Sunday."""
+    if policy == 'always':
+        return True
+    if policy == 'red':
+        return not gate_green
+    if policy == 'red-or-sunday':
+        return (not gate_green) or today.weekday() == 6
+    raise ValueError(f'unknown email policy {policy!r}')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--aemo-db', default=str(DATA_DIR / 'aemo_test.duckdb'),
@@ -177,6 +188,8 @@ def main(argv=None):
     ap.add_argument('--data-dir', default=str(DATA_DIR), help='snapshots go to <data-dir>/duid_mapping_history')
     ap.add_argument('--dry-run', action='store_true', help='compute, validate, print; no writes, no email')
     ap.add_argument('--no-email', action='store_true')
+    ap.add_argument('--email-policy', choices=['always', 'red', 'red-or-sunday'], default='always',
+                    help='when to email the run summary (failures always email)')
     args = ap.parse_args(argv)
     notes = []
     today = dt.date.today()
@@ -226,7 +239,8 @@ def main(argv=None):
         if con is not None:
             con.close()
 
-    if not args.dry_run and not args.no_email:
+    if not args.dry_run and not args.no_email and \
+            should_email(args.email_policy, bc.gate_passed(gate), today):
         counts = current['status'].value_counts().to_dict()
         subj = (f'Battery capacity: gate {"GREEN" if bc.gate_passed(gate) else "RED"}, '
                 f'{counts.get("measured", 0)} measured, {counts.get("registered_fallback", 0)} fallback, '

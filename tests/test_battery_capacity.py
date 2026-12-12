@@ -514,3 +514,30 @@ def test_end_to_end_dry_run_writes_nothing(tmp_path):
     assert 'battery_capacity' not in tables
     c.close()
     assert not (tmp_path / 'duid_mapping_history').exists()
+
+
+# ------------------------------------------------------------------ email policy
+
+@pytest.mark.parametrize('policy,green,weekday,expected', [
+    ('always', True, 2, True),
+    ('always', False, 2, True),
+    ('red', True, 2, False),
+    ('red', False, 2, True),
+    ('red-or-sunday', True, 2, False),
+    ('red-or-sunday', False, 2, True),
+    ('red-or-sunday', True, 6, True),
+])
+def test_should_email(policy, green, weekday, expected):
+    import datetime as dt
+    day = dt.date(2026, 12, 7) + dt.timedelta(days=weekday)   # 7 Dec 2026 is a Monday
+    assert day.weekday() == weekday
+    assert script.should_email(policy, green, day) is expected
+
+
+def test_email_policy_red_skips_send_on_green(tmp_path, monkeypatch):
+    read, write, bids = build_dbs(tmp_path)
+    sent = []
+    monkeypatch.setattr(script, 'send_email', lambda subj, body: sent.append(subj))
+    assert script.main(['--aemo-db', str(write), '--aemo-read-db', str(read), '--bids-db', str(bids),
+                        '--data-dir', str(tmp_path), '--email-policy', 'red']) == 0
+    assert sent == []
