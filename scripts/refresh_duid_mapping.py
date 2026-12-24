@@ -39,6 +39,7 @@ DATA_DIR = Path('/Users/davidleitch/aemo_production/data')
 WRITE_DB = DATA_DIR / 'aemo_test.duckdb'
 READ_DB = DATA_DIR / 'aemo_readonly.duckdb'
 HISTORY_DIR = DATA_DIR / 'duid_mapping_history'
+LOSS_FACTORS = DATA_DIR / 'loss_factors.parquet'
 ACTIVE_DAYS = 14
 HEADERS = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
                          '(KHTML, like Gecko) Chrome/124.0 Safari/537.36'}
@@ -75,7 +76,8 @@ def _csv_from_zip(path):
 
 
 def fetch_mms(tmp, today):
-    """Newest month (current back 4) where both tables exist. Returns (summary, detail, label)."""
+    """Newest month (current back 4) where both tables exist.
+    Returns (summary, detail, label, full summary table)."""
     for y, m in dr.candidate_months(today, 4):
         paths = {}
         for table in ('DUDETAILSUMMARY', 'DUDETAIL'):
@@ -84,10 +86,11 @@ def fetch_mms(tmp, today):
                 break
             paths[table] = p
         else:
-            summary = dr.latest_dudetailsummary(dr.parse_mms_csv(_csv_from_zip(paths['DUDETAILSUMMARY'])))
+            full = dr.parse_mms_csv(_csv_from_zip(paths['DUDETAILSUMMARY']))
+            summary = dr.latest_dudetailsummary(full)
             detail = dr.latest_dudetail(dr.parse_mms_csv(_csv_from_zip(paths['DUDETAIL'])))
-            return summary, detail, f'{y}-{m:02d}'
-    return None, None, None
+            return summary, detail, f'{y}-{m:02d}', full
+    return None, None, None, None
 
 
 # ------------------------------------------------------------------ DB reads
@@ -270,7 +273,7 @@ def main(argv=None):
         print('Downloading registration list ...')
         reg = fetch_registration(tmp)
         print('Downloading MMSDM DUDETAILSUMMARY / DUDETAIL ...')
-        summary, detail, month = fetch_mms(tmp, today)
+        summary, detail, month, full = fetch_mms(tmp, today)
 
     if reg is None and summary is None:
         msg = 'duid_mapping refresh FAILED: both sources failed to download'
@@ -287,6 +290,14 @@ def main(argv=None):
     else:
         print(f'Sources: registration list ({len(reg)} DUIDs), MMSDM {month} '
               f'({len(summary)} summary, {len(detail)} detail)')
+    if full is not None:
+        try:                       # the station page's loss factors; never blocks the mapping refresh
+            factors = dr.loss_factors(full)
+            if not args.dry_run:
+                dr.write_loss_factors(factors, LOSS_FACTORS)
+            print(f'Loss factors: {len(factors)} rows from MMSDM {month}')
+        except Exception as e:
+            notes.append(f'Loss factors were not updated: {e}')
     partial = bool(notes)
 
     ref = dr.build_reference(reg, summary, detail)

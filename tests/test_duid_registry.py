@@ -563,3 +563,41 @@ def test_audit_files(tmp_path):
     ep = dr.write_edits(edits, tmp_path, dt.date(2026, 10, 8))
     assert ep.name == 'refresh_edits_20261008.csv'
     assert list(pd.read_csv(ep).columns) == ['duid', 'action', 'field', 'old', 'new']
+
+
+# ------------------------------------------------------------------ loss factors
+
+LOSS_CSV = '\n'.join([
+    'I,PARTICIPANT_REGISTRATION,DUDETAILSUMMARY,7,DUID,START_DATE,END_DATE,DISPATCHTYPE,CONNECTIONPOINTID,'
+    'TRANSMISSIONLOSSFACTOR,DISTRIBUTIONLOSSFACTOR,SECONDARY_TLF',
+    'D,PARTICIPANT_REGISTRATION,DUDETAILSUMMARY,7,OLD1,"2015/07/01 00:00:00","2016/07/01 00:00:00",GENERATOR,C0,0.9,1,',
+    'D,PARTICIPANT_REGISTRATION,DUDETAILSUMMARY,7,GEN1,"2025/07/01 00:00:00","2026/07/01 00:00:00",GENERATOR,C1,0.8854,1,',
+    'D,PARTICIPANT_REGISTRATION,DUDETAILSUMMARY,7,GEN1,"2026/07/01 00:00:00","2999/12/31 00:00:00",GENERATOR,C1,0.8554,1.02,',
+    'D,PARTICIPANT_REGISTRATION,DUDETAILSUMMARY,7,BAT1,"2026/07/01 00:00:00","2999/12/31 00:00:00",BIDIRECTIONAL,C2,0.975,1,0.9691',
+    'D,PARTICIPANT_REGISTRATION,DUDETAILSUMMARY,7,PMP1,"2026/07/01 00:00:00","2999/12/31 00:00:00",LOAD,C3,0.99,,',
+])
+
+
+def test_loss_factors_by_year_and_direction():
+    f = dr.loss_factors(dr.parse_mms_csv(LOSS_CSV))
+    assert 'OLD1' not in set(f.duid)                       # ended before the price history
+    g = f[f.duid == 'GEN1'].sort_values('start_date')
+    assert g.tlf_gen.tolist() == [0.8854, 0.8554] and g.dlf.tolist() == [1.0, 1.02]
+    # AEMO's open end (2999) is beyond pandas' range; it must stay "still current", never blank
+    assert f.end_date.notna().all() and g.end_date.iloc[-1] > pd.Timestamp('2090-01-01')
+    b = f[f.duid == 'BAT1'].iloc[0]                        # a battery is paid on its secondary factor
+    assert (b.tlf_gen, b.tlf_load) == (0.9691, 0.975)
+    p = f[f.duid == 'PMP1'].iloc[0]
+    assert (p.tlf_load, p.dlf, p.dispatch_type) == (0.99, 1.0, 'LOAD')
+
+
+def test_loss_factors_write_refuses_a_shrunken_file(tmp_path):
+    f = dr.loss_factors(dr.parse_mms_csv(LOSS_CSV))
+    path = tmp_path / 'loss_factors.parquet'
+    dr.write_loss_factors(f, path)
+    assert len(pd.read_parquet(path)) == len(f) and [p.name for p in tmp_path.iterdir()] == [path.name]
+    with pytest.raises(ValueError):
+        dr.write_loss_factors(f.head(1), path)
+    with pytest.raises(ValueError):
+        dr.write_loss_factors(f.head(0), tmp_path / 'other.parquet')
+    assert len(pd.read_parquet(path)) == len(f)

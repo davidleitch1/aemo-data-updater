@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import io
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -225,6 +226,42 @@ def latest_dudetailsummary(df: pd.DataFrame) -> pd.DataFrame:
                         'PARTICIPANTID') if c in df.columns]
     out = df.sort_values('START_DATE', kind='stable').groupby('DUID', sort=False).tail(1)
     return out[keep].reset_index(drop=True)
+
+
+LOSS_FROM = pd.Timestamp('2020-01-01')      # the dashboard's price history starts in 2020
+OPEN_END = pd.Timestamp('2100-01-01')       # AEMO's 2999/12/31 does not fit a pandas timestamp
+
+
+def loss_factors(df: pd.DataFrame) -> pd.DataFrame:
+    """Loss factors per DUID and date range from the full DUDETAILSUMMARY table.
+
+    A generator is paid MWh x DLF x TLF x regional price. A battery has two transmission
+    factors: SECONDARY_TLF applies when it discharges and TRANSMISSIONLOSSFACTOR when it
+    charges (its AEMO price limits equal the market cap times exactly those factors)."""
+    num = lambda c: pd.to_numeric(df[c], errors='coerce')  # noqa: E731
+    tlf, second = num('TRANSMISSIONLOSSFACTOR'), num('SECONDARY_TLF')
+    battery = df['DISPATCHTYPE'] == 'BIDIRECTIONAL'
+    out = pd.DataFrame({
+        'duid': df['DUID'], 'dispatch_type': df['DISPATCHTYPE'],
+        'connection_point': df['CONNECTIONPOINTID'],
+        'start_date': pd.to_datetime(df['START_DATE'], errors='coerce'),
+        'end_date': pd.to_datetime(df['END_DATE'], errors='coerce').fillna(OPEN_END),
+        'tlf_gen': second.where(battery & second.notna(), tlf), 'tlf_load': tlf,
+        'dlf': num('DISTRIBUTIONLOSSFACTOR').fillna(1.0)})
+    out = out[(out.end_date > LOSS_FROM) & out.start_date.notna() & out.tlf_load.notna()]
+    return out.sort_values(['duid', 'start_date']).reset_index(drop=True)
+
+
+def write_loss_factors(f: pd.DataFrame, path) -> None:
+    """Replace the file in one step. Refuses an empty or much smaller table, so a bad
+    download cannot wipe the history."""
+    path = Path(path)
+    had = len(pd.read_parquet(path, columns=['duid'])) if path.exists() else 1
+    if len(f) < 0.9 * had:
+        raise ValueError(f'loss factors: {len(f)} rows against {had} on file, not written')
+    tmp = path.with_name(path.name + '.tmp')
+    f.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
 
 
 def latest_dudetail(df: pd.DataFrame) -> pd.DataFrame:
