@@ -1,104 +1,109 @@
 """
-Tests for DuckDB read-only replica mechanism.
+Tests for the DuckDB read-only replica mechanism, on temporary files only.
 
 Verifies that:
-1. The replica file is readable
-2. The atomic copy leaves no .tmp files
-3. Failed copies clean up partial files
-4. No lock contention between writer and replica reader
+1. The replica the collector makes is readable
+2. The copy leaves no .tmp files
+3. A failed copy cleans up partial files and leaves the old replica in place
+4. A write lock on the primary does not block reads on the replica
+
+Every path here is under pytest's tmp_path. An earlier version used the production paths,
+and run without the .env (so the collector fell back to the empty data/aemo.duckdb) it cloned
+that empty file over the live dashboard replica on 12 Dec 2026. test_production_replica_untouched
+guards against that coming back.
 """
 
-import os
 import sys
-import time
-import shutil
-import tempfile
 from pathlib import Path
 from unittest import mock
 
 import duckdb
 import pytest
 
-# Add src to path so we can import the collector
 sys.path.insert(0, str(Path(__file__).parent.parent / 'src'))
 
-DB_PATH = Path('/Users/davidleitch/aemo_production/data/aemo_test.duckdb')
-READONLY_PATH = Path('/Users/davidleitch/aemo_production/data/aemo_readonly.duckdb')
+PRODUCTION_DATA = Path('/Users/davidleitch/aemo_production/data')
 
 
-def test_replica_is_readable():
-    """Verify aemo_readonly.duckdb exists and can be opened read-only."""
-    assert READONLY_PATH.exists(), f"Replica not found at {READONLY_PATH}"
+@pytest.fixture
+def collector(tmp_path, monkeypatch):
+    """A DuckDBCollector whose every database path is under tmp_path."""
+    for var in ('AEMO_DUCKDB_PATH', 'AEMO_BIDS_DUCKDB_PATH', 'AEMO_CONSTRAINTS_DUCKDB_PATH',
+                'AEMO_DATA_PATH'):
+        monkeypatch.delenv(var, raising=False)
+    primary = tmp_path / 'aemo_test.duckdb'
+    con = duckdb.connect(str(primary))
+    con.execute('CREATE TABLE generation_5min AS SELECT range AS n FROM range(100)')
+    con.close()
 
-    conn = duckdb.connect(str(READONLY_PATH), read_only=True)
-    try:
-        result = conn.execute("SELECT COUNT(*) FROM generation_5min").fetchone()
-        assert result[0] > 0, "Replica has no data in generation_5min"
-        print(f"  Replica has {result[0]:,} rows in generation_5min")
-    finally:
-        conn.close()
-
-
-def test_atomic_copy():
-    """Call _copy_to_readonly() and verify no .tmp file remains."""
     from aemo_updater.collectors.unified_collector_duckdb import DuckDBCollector
+    c = DuckDBCollector(config={
+        'data_path': str(tmp_path),
+        'duckdb_path': str(primary),
+        'bids_duckdb_path': str(tmp_path / 'bids.duckdb'),
+        'constraints_duckdb_path': str(tmp_path / 'constraints.duckdb'),
+        'bid_file_state_path': str(tmp_path / 'bid_file_state.json'),
+    })
+    for p in (c.db_path, c.bids_db_path, c.constraints_db_path, c.bid_file_state_path):
+        assert tmp_path in Path(p).parents, f'collector path escaped tmp_path: {p}'
+    return c
 
-    collector = DuckDBCollector()
+
+def _replica(c):
+    return c.db_path.parent / 'aemo_readonly.duckdb'
+
+
+def test_replica_is_readable(collector):
     collector._copy_to_readonly()
-
-    tmp_path = DB_PATH.parent / 'aemo_readonly.duckdb.tmp'
-    assert not tmp_path.exists(), f"Temporary file still exists: {tmp_path}"
-    assert READONLY_PATH.exists(), f"Replica missing after copy: {READONLY_PATH}"
-
-    # Verify the replica is a valid DuckDB file
-    conn = duckdb.connect(str(READONLY_PATH), read_only=True)
+    conn = duckdb.connect(str(_replica(collector)), read_only=True)
     try:
-        tables = [t[0] for t in conn.execute("SHOW TABLES").fetchall()]
-        assert len(tables) > 0, "Replica has no tables"
-        print(f"  Replica has {len(tables)} tables after atomic copy")
+        assert conn.execute('SELECT COUNT(*) FROM generation_5min').fetchone()[0] == 100
     finally:
         conn.close()
 
 
-def test_cleanup_on_failure():
-    """Verify .tmp file is cleaned up when copy fails."""
-    from aemo_updater.collectors.unified_collector_duckdb import DuckDBCollector
-
-    collector = DuckDBCollector()
-    tmp_path = DB_PATH.parent / 'aemo_readonly.duckdb.tmp'
-
-    # Make the replica refresh fail (it clones, falling back to shutil.copy2)
-    with mock.patch('aemo_updater.collectors.unified_collector_duckdb.refresh_replica',
-                    side_effect=OSError("Simulated disk error")):
-        collector._copy_to_readonly()
-
-    assert not tmp_path.exists(), f"Temporary file not cleaned up: {tmp_path}"
-    print("  .tmp file cleaned up after simulated failure")
-
-
-def test_no_lock_contention():
-    """Key test: writer on aemo_test.duckdb, reader on aemo_readonly.duckdb.
-
-    This test verifies the core benefit of the read replica approach:
-    a write lock on the source file does NOT block reads on the replica.
-    """
-    # Open a write connection to the source (simulates collector)
-    write_conn = duckdb.connect(str(DB_PATH))
+def test_atomic_copy(collector):
+    collector._copy_to_readonly()
+    assert not (collector.db_path.parent / 'aemo_readonly.duckdb.tmp').exists()
+    conn = duckdb.connect(str(_replica(collector)), read_only=True)
     try:
-        # While write lock is held, open read-only connection to replica
-        read_conn = duckdb.connect(str(READONLY_PATH), read_only=True)
+        assert 'generation_5min' in [t[0] for t in conn.execute('SHOW TABLES').fetchall()]
+    finally:
+        conn.close()
+
+
+def test_cleanup_on_failure(collector):
+    collector._copy_to_readonly()                      # a good replica first
+    before = _replica(collector).read_bytes()
+    with mock.patch('aemo_updater.collectors.unified_collector_duckdb.refresh_replica',
+                    side_effect=OSError('Simulated disk error')):
+        collector._copy_to_readonly()
+    assert not (collector.db_path.parent / 'aemo_readonly.duckdb.tmp').exists()
+    assert _replica(collector).read_bytes() == before  # old replica left in place
+
+
+def test_no_lock_contention(collector):
+    """A write lock on the primary does not block reads on the replica."""
+    collector._copy_to_readonly()
+    write_conn = duckdb.connect(str(collector.db_path))
+    try:
+        read_conn = duckdb.connect(str(_replica(collector)), read_only=True)
         try:
-            # This query should succeed without IOException
-            result = read_conn.execute(
-                "SELECT COUNT(*) FROM generation_5min"
-            ).fetchone()
-            assert result[0] > 0, "Read from replica failed while source is write-locked"
-            print(f"  Read {result[0]:,} rows from replica while source write-locked")
+            assert read_conn.execute('SELECT COUNT(*) FROM generation_5min').fetchone()[0] == 100
         finally:
             read_conn.close()
     finally:
         write_conn.close()
 
 
-if __name__ == '__main__':
-    pytest.main([__file__, '-v'])
+def test_production_replica_untouched(collector):
+    """Running the replica tests leaves the production replica exactly as it was."""
+    prod = PRODUCTION_DATA / 'aemo_readonly.duckdb'
+    if not prod.exists():
+        return                                         # not on the collector host
+    before = (prod.stat().st_ino, prod.stat().st_mtime_ns)
+    collector._copy_to_readonly()
+    after = (prod.stat().st_ino, prod.stat().st_mtime_ns)
+    # The live collector may legitimately replace it between the two reads; allow that only if
+    # the new file is not tiny (an empty DuckDB is ~12 KB).
+    assert before == after or prod.stat().st_size > 1_000_000
