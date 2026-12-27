@@ -38,6 +38,7 @@ from aemo_updater.collectors.bids_mmsdm import (  # noqa: E402
     bidofferperiod_frame, iter_bidofferperiod_rows, parse_biddayoffer_mmsdm,
 )
 from aemo_updater.collectors.bids_store import ensure_bids_tables, merge_bids  # noqa: E402
+from aemo_updater.db import register  # noqa: E402
 
 BASE = "https://nemweb.com.au/Data_Archive/Wholesale_Electricity/MMSDM"
 HEADERS = {"User-Agent": "AEMO Dashboard Data Collector"}
@@ -126,7 +127,7 @@ def _flush(conn, batch: list) -> int:
     if not batch:
         return 0
     df = bidofferperiod_frame(batch)
-    conn.register("_b", df)
+    register(conn, "_b", df)
     conn.execute("INSERT INTO stg_vol SELECT * FROM _b")
     conn.unregister("_b")
     return len(df)

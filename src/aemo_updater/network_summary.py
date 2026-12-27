@@ -34,6 +34,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
+from .db import register
 from .network_equation import build_equation_tables
 
 STABILITY_TYPES = {"System Strength", "Islanding - Unit"}
@@ -382,7 +383,7 @@ def _step_constraint_meta(con, registry=None, today: Optional[str] = None) -> No
     base["element_src"] = [e[1] for e in es]
     base["region"] = base.cid.map(region_of)
     base = base.sort_values(["n365", "cid"], ascending=[False, True]).reset_index(drop=True)
-    con.register("cbase_py", base)
+    register(con, "cbase_py", base)
     _x(con, "create or replace temp table cbase2 as select * from cbase_py")
     con.unregister("cbase_py")
     # unit terms of each constraint's latest definition version, units as mapped at its last binding
@@ -405,7 +406,7 @@ def _step_constraint_meta(con, registry=None, today: Optional[str] = None) -> No
     _x(con, "create or replace temp table registry_out as select ?::varchar as j", [json.dumps(reg_out, ensure_ascii=False)])
     created = {a: v.get("created") for a, v in reg_out["areas"].items()}
     base["area_id"] = base.cid.map(amap)
-    con.register("cbase_py", base)
+    register(con, "cbase_py", base)
     _x(con, "create or replace temp table cbase3 as select * from cbase_py")
     con.unregister("cbase_py")
     _x(con, """create or replace temp table constraint_meta as
@@ -423,7 +424,7 @@ def _step_constraint_meta(con, registry=None, today: Optional[str] = None) -> No
         "region": [g.region.iat[0] for _, g in ar],
         "limittype": [g.limittype.iat[0] for _, g in ar],
         "n_constraints": [len(g) for _, g in ar]})
-    con.register("area_py", area_py)
+    register(con, "area_py", area_py)
     _x(con, "create or replace temp table area_base as select * from area_py")
     con.unregister("area_py")
 
@@ -514,7 +515,7 @@ def _step_area_names(con) -> None:
         if r.area_id in ov:
             nm, src = ov[r.area_id].name, "override"
         names.append((r.area_id, nm, src))
-    con.register("nm_py", pd.DataFrame(names, columns=["area_id", "nm", "src"]))
+    register(con, "nm_py", pd.DataFrame(names, columns=["area_id", "nm", "src"]))
     _x(con, "update area set name = n.nm, name_source = n.src from nm_py n where area.area_id = n.area_id")
     con.unregister("nm_py")
 

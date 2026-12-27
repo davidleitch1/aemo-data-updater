@@ -14,11 +14,14 @@ from __future__ import annotations
 import csv
 import io
 import re
+import ssl
 import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional
+
+import certifi
 
 DIR_URL = "https://nemweb.com.au/Reports/Current/Network/"
 UA = "Mozilla/5.0"
@@ -27,7 +30,9 @@ STATE_NAME = "network_outages_last.txt"
 
 def http_get(url: str, timeout: float = 120) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    # certifi's roots: the system bundle lacks the root nemweb has used since 15 Dec 2026
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
         return r.read()
 
 

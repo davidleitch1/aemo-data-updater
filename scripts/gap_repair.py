@@ -57,6 +57,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from aemo_updater.collectors.unified_collector import UnifiedAEMOCollector
+from aemo_updater.db import register
 
 # Paths follow the package convention -- env var with a machine default -- so
 # this runs on .68/.69 or against a scratch copy without editing. The GAP_REPAIR_*
@@ -894,7 +895,7 @@ class GapRepairer:
                 continue
             labels = pd.DataFrame({'label': pd.to_datetime(
                 sorted(set(rep['label']) | fill))})
-            con.register('labels_df', labels)
+            register(con, 'labels_df', labels)
             con.execute(f"""
                 CREATE OR REPLACE TEMP TABLE rebuilt AS
                 SELECT a.label AS settlementdate, s.{key}, {aggs}
@@ -908,7 +909,7 @@ class GapRepairer:
             con.unregister('labels_df')
             if not rep.empty:
                 rep['label'] = pd.to_datetime(rep['label'])
-                con.register('rep_df', rep)
+                register(con, 'rep_df', rep)
                 con.execute(f"""
                     DELETE FROM {tgt} WHERE EXISTS (
                       SELECT 1 FROM rep_df p, rebuilt r

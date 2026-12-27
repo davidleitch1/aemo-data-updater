@@ -18,6 +18,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .db import register
+
 TRADING_DAY_OFFSET = pd.Timedelta(hours=4, minutes=5)
 INTERVAL = pd.Timedelta(minutes=5)
 OPERATING_FRACTION = 0.10          # of reg_mwh (or 2h of reg_mw) discharged per operating day
@@ -408,8 +410,8 @@ def write_capacity_tables(con, monthly, current):
     cu = current[CURRENT_COLS].copy()
     cu['operating_from'] = pd.to_datetime(cu['operating_from'])
     cu['basis_month'] = pd.to_datetime(cu['basis_month'])
-    con.register('_bcm', mo)
-    con.register('_bcc', cu)
+    register(con, '_bcm', mo)
+    register(con, '_bcc', cu)
     con.execute('BEGIN TRANSACTION')
     try:
         con.execute('DROP TABLE IF EXISTS battery_capacity_monthly')
@@ -464,7 +466,7 @@ def update_duid_mapping(con, current, data_dir, today=None):
     use_meas = tgt['status'].isin(['measured', 'registered_fallback'])
     tgt['new_mw'] = np.where(use_meas, tgt['usable_mw'], tgt['reg_mw'])
     tgt['new_mwh'] = np.where(use_meas, tgt['usable_mwh'], tgt['reg_mwh'])
-    con.register('_bct', tgt)
+    register(con, '_bct', tgt)
     n = 0
     # ALTER TABLE cannot share a transaction with later updates of the same table in DuckDB, so the
     # (empty) columns are added first. The fill below happens only when they were just added, or

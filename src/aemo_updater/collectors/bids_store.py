@@ -13,6 +13,7 @@ from typing import List, Optional
 
 import pandas as pd
 
+from ..db import register
 from .bids_parser import PRICE_BANDS, VOL_BANDS
 
 BID_KEYS: List[str] = ["settlementdate", "duid", "direction"]
@@ -56,7 +57,7 @@ def ensure_bids_tables(conn) -> None:
 def _merge(conn, table: str, df: Optional[pd.DataFrame], keys: List[str]) -> int:
     if df is None or df.empty:
         return 0
-    conn.register("_bids_new", df)
+    register(conn, "_bids_new", df)
     try:
         conn.execute("BEGIN TRANSACTION")
         key_list = ", ".join(keys)

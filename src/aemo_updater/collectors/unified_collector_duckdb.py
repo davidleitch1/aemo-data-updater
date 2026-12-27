@@ -28,6 +28,7 @@ from typing import Dict, List, Optional
 import duckdb
 import pandas as pd
 
+from ..db import register
 from .unified_collector import UnifiedAEMOCollector, classify_duid_fuel
 from ..replica import refresh_replica
 from .. import bid_file_state
@@ -197,7 +198,7 @@ class DuckDBCollector(UnifiedAEMOCollector):
                           self.conn.execute(f"DESCRIBE {table_name}").fetchall()]
             carried = [c for c in table_cols if c not in df.columns]
 
-            self.conn.register('_new_data', df)
+            register(self.conn, '_new_data', df)
             try:
                 self.conn.execute('BEGIN TRANSACTION')
 
@@ -484,7 +485,7 @@ class DuckDBCollector(UnifiedAEMOCollector):
         try:
             demand_less_snsg_df = self.collect_30min_demand_less_snsg()
             if not demand_less_snsg_df.empty:
-                self.conn.register('_snsg_data', demand_less_snsg_df)
+                register(self.conn, '_snsg_data', demand_less_snsg_df)
                 try:
                     self.conn.execute("""
                         UPDATE demand30
@@ -806,7 +807,7 @@ class DuckDBCollector(UnifiedAEMOCollector):
 
         insert_df = pd.DataFrame(rows)
         try:
-            self.conn.register('_new_duids', insert_df)
+            register(self.conn, '_new_duids', insert_df)
             try:
                 col_list = ', '.join(f'"{c}"' for c in insert_df.columns)
                 self.conn.execute(
